@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AIGC 图像鉴伪 Agent</title>
+<style>
+:root{--bg:#0f172a;--card:#1e293b;--bd:#334155;--tx:#e2e8f0;--mut:#94a3b8;--ok:#22c55e;--run:#38bdf8;--err:#ef4444;--warn:#f59e0b}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.6 system-ui,sans-serif;padding:20px}
+.wrap{max-width:1100px;margin:0 auto;display:grid;gap:16px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:16px}
+h1{margin:0;font-size:20px}.sub{color:var(--mut);font-size:13px;margin-top:4px}
+.bar{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+button{background:#2563eb;color:#fff;border:0;border-radius:6px;padding:8px 16px;cursor:pointer;font-weight:600}
+button:disabled{opacity:.5;cursor:not-allowed}
+.nodes{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:8px;margin-top:10px}
+.node{border:1px solid var(--bd);border-radius:8px;padding:8px 10px;background:#0b1220;transition:.2s}
+.node .n{font-weight:600;font-size:13px}.node .s{font-size:12px;color:var(--mut);margin-top:2px;word-break:break-all}
+.node.running{border-color:var(--run);box-shadow:0 0 0 1px var(--run)}.node.ok{border-color:var(--ok)}
+.node.skipped{opacity:.42;background:#111827;border-style:dashed}.node.error{border-color:var(--err)}
+.badge{display:inline-block;padding:2px 10px;border-radius:999px;font-weight:700;font-size:13px;margin-right:8px}
+.b-fake{background:#7f1d1d;color:#fecaca}.b-real{background:#14532d;color:#bbf7d0}.b-uncertain{background:#78350f;color:#fde68a}
+.tag{display:inline-block;padding:2px 8px;border-radius:6px;font-size:12px;background:#334155;margin-right:6px}
+.imgs{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-top:12px}
+figure{margin:0;border:1px solid var(--bd);border-radius:8px;overflow:hidden;background:#0b1220}
+figure img{display:block;width:100%;height:240px;object-fit:contain;background:#020617}
+figcaption{padding:8px 10px;font-size:12px;color:var(--mut)}
+ul{margin:8px 0 0;padding-left:18px}.errbox{color:#fca5a5;margin-top:8px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <div class="bar" style="justify-content:space-between">
+      <div><h1>AIGC 图像鉴伪 Agent</h1><div class="sub" id="health">正在连接服务…</div></div>
+      <div class="sub">LangGraph 分层路由 · 本地分类器 + ELA/FFT + VLM</div>
+    </div>
+  </div>
+  <div class="card">
+    <form id="f" class="bar">
+      <input type="file" id="file" accept="image/jpeg,image/png,image/webp" required>
+      <label><input type="checkbox" id="deep"> 强制深度取证（force_deep）</label>
+      <button type="submit" id="btn">开始检测</button>
+    </form>
+    <div id="err" class="errbox"></div>
+  </div>
+  <div class="card">
+    <div class="bar" style="justify-content:space-between">
+      <strong>执行流水线（7 节点实时流）</strong>
+      <span id="routeInfo" class="sub">等待提交任务</span>
+    </div>
+    <div class="nodes" id="nodes"></div>
+  </div>
+  <div class="card" id="resCard" style="display:none">
+    <div id="verdictHead" class="bar"></div>
+    <p id="reportTxt" style="margin:10px 0 6px"></p>
+    <div id="metaLine" class="sub"></div>
+    <ul id="reasons"></ul>
+    <div class="imgs" id="imgs"></div>
+  </div>
+</div>
+<script>
+const NODES=["intake","metadata_tool","local_classifier","router","artifact_tool","vlm_review","synthesizer"];
+const $=id=>document.getElementById(id);
+let es=null,previewUrl=null;
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+function renderNodes(){
+  $("nodes").innerHTML=NODES.map(n=>`<div class="node" id="nd-${n}"><div class="n">${n}</div><div class="s">pending</div></div>`).join("");
+}
+function setNode(n,cls,txt){
+  const el=$("nd-"+n); if(!el)return;
+  el.className="node "+cls; el.querySelector(".s").textContent=txt;
+}
+renderNodes();
+fetch("/healthz").then(r=>r.json()).then(h=>{
+  $("health").textContent=`模型: ${h.model_id} (${h.device}/${h.precision}) · VLM: ${h.vlm_mode} · 版本: ${h.pipeline_version}`;
+}).catch(()=>{$("health").textContent="服务健康检查失败";});
+
+function showResult(r){
+  $("resCard").style.display="block";
+  const lblMap={fake:"疑似 AI 生成 (FAKE)",real:"倾向真实拍摄 (REAL)",uncertain:"不确定 (UNCERTAIN)"};
+  const cls="b-"+(r.label||"uncertain");
+  const tags=[
+    `route: ${r.route}`,
+    r.cache_hit?"缓存命中":"",
+    r.degraded?"降级结果":"",
+    `总耗时: ${r.timing?.total_ms??"-"} ms`,
+    `VLM调用: ${r.cost?.vlm_calls??0} ($${(r.cost?.est_cost_usd??0).toFixed(4)})`
+  ].filter(Boolean).map(t=>`<span class="tag">${esc(t)}</span>`).join("");
+  $("verdictHead").innerHTML=`<span class="badge ${cls}">${esc(lblMap[r.label]||r.label)}</span>`
+    +`<span>fake_score=${Number(r.fake_score).toFixed(3)} · confidence=${Number(r.confidence).toFixed(3)}</span>${tags}`;
+  $("reportTxt").textContent=r.report||"";
+  $("metaLine").textContent=`task_id=${r.task_id} · route_reason=${r.route_reason||"-"} · pipeline=${r.pipeline_version||"-"}`;
+  $("reasons").innerHTML=(r.reasons||[]).map(x=>`<li><b>[${esc(x.source)} | w=${x.weight}]</b> ${esc(x.text)}</li>`).join("");
+  const figs=[];
+  if(previewUrl)figs.push({src:previewUrl,cap:"原图（上传预览）"});
+  for(const ev of (r.evidence||[])){
+    const title=ev.type==="ela_heatmap"?"ELA 误差热力图":ev.type==="fft_spectrum"?"FFT 频谱图":ev.type;
+    figs.push({src:ev.url,cap:`${title} — ${ev.note||""}`});
+  }
+  $("imgs").innerHTML=figs.map(f=>`<figure><img src="${esc(f.src)}" alt="${esc(f.cap)}"><figcaption>${esc(f.cap)}</figcaption></figure>`).join("");
+}
+
+$("f").onsubmit=async e=>{
+  e.preventDefault(); $("err").textContent="";
+  const file=$("file").files[0]; if(!file)return;
+  if(es){es.close();es=null;}
+  if(previewUrl)URL.revokeObjectURL(previewUrl);
+  previewUrl=URL.createObjectURL(file);
+  renderNodes(); $("resCard").style.display="none"; $("routeInfo").textContent="已提交，等待事件流…";
+  $("btn").disabled=true;
+  try{
+    const fd=new FormData(); fd.append("file",file); fd.append("force_deep",$("deep").checked?"true":"false");
+    const resp=await fetch("/api/v1/detections",{method:"POST",body:fd});
+    const data=await resp.json();
+    if(!resp.ok)throw new Error(data?.error?.message||`HTTP ${resp.status}`);
+    es=new EventSource(data.events_url);
+    es.addEventListener("task_started",ev=>{
+      const d=JSON.parse(ev.data);
+      $("routeInfo").textContent=`task=${d.task_id.slice(0,10)}… · force_deep=${d.force_deep}`;
+    });
+    es.addEventListener("node_start",ev=>{
+      const d=JSON.parse(ev.data); setNode(d.node,"running","running…");
+    });
+    es.addEventListener("route_decision",ev=>{
+      const d=JSON.parse(ev.data);
+      $("routeInfo").textContent=`路由: ${d.route} (${d.reason})`;
+      (d.skipped_nodes||[]).forEach(n=>setNode(n,"skipped","skipped (short_circuit)"));
+    });
+    es.addEventListener("node_end",ev=>{
+      const d=JSON.parse(ev.data);
+      const st=d.status==="ok"?"ok":d.status==="skipped"?"skipped":"error";
+      const brief=d.error?d.error:`${d.status} · ${d.elapsed_ms}ms`;
+      setNode(d.node,st,brief);
+    });
+    es.addEventListener("final",ev=>{
+      const d=JSON.parse(ev.data);
+      if(d.result?.cache_hit)NODES.slice(1).forEach(n=>setNode(n,"skipped","skipped (cache_hit)"));
+      showResult(d.result); es.close(); es=null; $("btn").disabled=false;
+    });
+    es.addEventListener("error",ev=>{
+      if(ev.data){const d=JSON.parse(ev.data);$("err").textContent=`执行错误 [${d.code}]: ${d.message}`;}
+      else{$("err").textContent="SSE 连接异常中断";}
+      if(es){es.close();es=null;} $("btn").disabled=false;
+    });
+  }catch(err){
+    $("err").textContent=err.message||String(err); $("btn").disabled=false;
+  }
+};
+</script>
+</body>
+</html>
